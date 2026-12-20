@@ -4,6 +4,11 @@ import shutil
 import sys
 import re
 
+if __package__:
+    from . import config_storage as storage
+else:
+    import config_storage as storage
+
 from PySide6.QtCore import Qt, QSize
 from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import (
@@ -24,7 +29,7 @@ DEFAULT_CONFIG_PATH = os.path.join(APP_DIR, "config.json")
 ASSETS_DIR = os.path.join(APP_DIR, "assets_icons")
 ICONS_DIR = os.path.join(APP_DIR, "icons")
 
-COLS, ROWS, MAX_PAGES = 5, 3, 10
+COLS, ROWS, MAX_PAGES = storage.COLS, storage.ROWS, storage.MAX_PAGES
 
 def ensure_dirs():
     os.makedirs(ASSETS_DIR, exist_ok=True)
@@ -33,28 +38,64 @@ def ensure_dirs():
 def empty_config():
     return {"pc_ip": "192.168.15.56", "current_page": 1, "pages": {}}
 
-def load_config(path: str):
-    if not os.path.exists(path): return empty_config()
-    try:
-        with open(path, "r", encoding="utf-8") as f: 
-            return json.load(f)
-    except:
-        return empty_config()
+LOAD_ERRORS = {
+    storage.LoadStatus.EMPTY: "O arquivo de configuração está vazio.",
+    storage.LoadStatus.CORRUPT: "O arquivo não contém JSON válido em UTF-8.",
+    storage.LoadStatus.INVALID: "A estrutura do perfil é inválida.",
+    storage.LoadStatus.PERMISSION_DENIED: "Sem permissão para ler a configuração.",
+    storage.LoadStatus.READ_ERROR: "Falha ao ler a configuração. Verifique o arquivo e o dispositivo.",
+}
 
-def save_config(path: str, cfg: dict):
-    # Garante que o caminho de salvamento seja absoluto e correto
-    with open(path, "w", encoding="utf-8") as f: 
+
+def load_for_editor(path):
+    """Só abre o editor com um perfil válido ou em uma primeira utilização."""
+    while True:
+        result = storage.load_config(path)
+        if result.status == storage.LoadStatus.MISSING:
+            return empty_config()
+        if result.status == storage.LoadStatus.VALID:
+            return result.config
+        message = (f"{LOAD_ERRORS[result.status]}\n{path}\n{result.detail}\n\n"
+                   "O arquivo foi preservado. Corrija o problema e tente novamente "
+                   "ou cancele para sair.")
+        choice = QMessageBox.critical(None, "Não foi possível abrir o perfil", message,
+                                      QMessageBox.Retry | QMessageBox.Cancel, QMessageBox.Cancel)
+        if choice != QMessageBox.Retry:
+            return None
+
+def save_config(path: str, cfg: dict) -> bool:
+    # O destino pode ter se tornado ilegível desde a abertura do editor.
+    result = storage.load_config(path)
+    if result.status in LOAD_ERRORS:
+        QMessageBox.critical(None, "Gravação bloqueada",
+                             f"{LOAD_ERRORS[result.status]}\n{path}\n{result.detail}\n"
+                             "O arquivo de destino foi preservado.")
+        return False
+    mode = "x" if result.status == storage.LoadStatus.MISSING else "w"
+    with open(path, mode, encoding="utf-8") as f:
         json.dump(cfg, f, ensure_ascii=False, indent=2)
+    return True
+
+def slot_keys(cfg, page, btn_id):
+    if storage.uses_numeric_keys(cfg["pages"]):
+        return str(page), str(btn_id)
+    return f"p{page}", f"b{btn_id}"
 
 def get_slot(cfg: dict, page: int, btn_id: int):
-    return cfg.get("pages", {}).get(f"p{page}", {}).get(f"b{btn_id}")
+    page_key, button_key = slot_keys(cfg, page, btn_id)
+    return cfg["pages"].get(page_key, {}).get(button_key)
 
 def set_slot(cfg: dict, page: int, btn_id: int, slot: dict | None):
-    cfg.setdefault("pages", {}).setdefault(f"p{page}", {})
+    page_key, button_key = slot_keys(cfg, page, btn_id)
+    buttons = cfg["pages"].setdefault(page_key, {})
     if slot is None:
-        cfg["pages"][f"p{page}"].pop(f"b{btn_id}", None)
+        buttons.pop(button_key, None)
     else:
-        cfg["pages"][f"p{page}"][f"b{btn_id}"] = slot
+        previous = buttons.get(button_key, {}).copy()
+        old_field = storage.ACTION_FIELDS.get(previous.get("type"))
+        if old_field:
+            previous.pop(old_field, None)
+        buttons[button_key] = {**previous, **slot}
 
 def normalize_icon_dest_name(src_path: str) -> str:
     base = re.sub(r"[^a-z0-9_.-]", "_", os.path.basename(src_path).lower())
@@ -88,6 +129,24 @@ def iter_used_icons(cfg: dict):
                 if isinstance(slot, dict) and slot.get("icon"): 
                     yield slot["icon"]
 
+def format_hotkey(keys: list[str]) -> str:
+    return "+".join("[PLUS]" if key == "+" else key for key in keys)
+
+
+def parse_hotkey(text: str) -> list[str]:
+    """[PLUS] representa a tecla literal. Também aceita a grafia antiga CTRL++."""
+    text = text.strip()
+    if text == "+":
+        return ["+"]
+    if text.endswith("++"):
+        text = text[:-2] + "+[PLUS]"
+    parts = [part.strip().upper() for part in text.split("+")]
+    if not all(parts):
+        raise ValueError("Use + entre as teclas e [PLUS] para a tecla de adição. "
+                         "Exemplo: CTRL+[PLUS].")
+    return ["+" if part == "[PLUS]" else part for part in parts]
+
+
 class TileButton(QToolButton):
     def __init__(self, btn_id: int, parent=None):
         super().__init__(parent)
@@ -116,7 +175,9 @@ class EditSlotDialog(QDialog):
         self.type_combo = QComboBox()
         self.type_combo.addItems(["open_app", "open_url", "hotkey", "goto_page", "empty"])
         self.app_path, self.url, self.hotkey, self.icon_path = QLineEdit(), QLineEdit(), QLineEdit(), QLineEdit()
-        self.hotkey.setPlaceholderText("Ex: CTRL+SHIFT+S")
+        self.hotkey.setPlaceholderText("Ex: CTRL+SHIFT+S ou CTRL+[PLUS]")
+        self.hotkey.setToolTip("Use [PLUS] para a tecla de adição, por exemplo CTRL+[PLUS].")
+        self.original_keys = None
         self.goto_page = QSpinBox()
         self.goto_page.setRange(1, MAX_PAGES)
         
@@ -141,12 +202,17 @@ class EditSlotDialog(QDialog):
         root = QVBoxLayout(self); root.addLayout(form); root.addStretch(1); root.addWidget(box)
 
         if slot:
-            self.type_combo.setCurrentText(slot.get("type", "open_app"))
-            self.app_path.setText(slot.get("path", ""))
-            self.url.setText(slot.get("url", ""))
-            if isinstance(slot.get("keys"), list):
-                self.hotkey.setText("+".join(slot.get("keys", [])))
-            self.goto_page.setValue(int(slot.get("page", 1)))
+            action = slot["type"]
+            self.type_combo.setCurrentText(action)
+            if action == "open_app":
+                self.app_path.setText(slot["path"])
+            elif action == "open_url":
+                self.url.setText(slot["url"])
+            elif action == "hotkey":
+                self.original_keys = slot["keys"].copy()
+                self.hotkey.setText(format_hotkey(self.original_keys))
+            elif action == "goto_page":
+                self.goto_page.setValue(slot["page"])
             self.icon_path.setText(slot.get("icon", ""))
             
         self.type_combo.currentTextChanged.connect(self.update_enabled)
@@ -177,6 +243,17 @@ class EditSlotDialog(QDialog):
             self.accept()
             return
             
+        if t == "hotkey":
+            text = self.hotkey.text()
+            if self.original_keys is not None and text == format_hotkey(self.original_keys):
+                keys = self.original_keys.copy()
+            else:
+                try:
+                    keys = parse_hotkey(text)
+                except ValueError as exc:
+                    QMessageBox.warning(self, "Atalho inválido", str(exc))
+                    return
+
         # Trata o ícone: se for caminho absoluto, importa para a pasta local
         raw_icon = self.icon_path.text().strip()
         if os.path.isabs(raw_icon):
@@ -189,19 +266,18 @@ class EditSlotDialog(QDialog):
         elif t == "open_url": 
             self.result_slot = {"type": "open_url", "url": self.url.text().strip(), "icon": icon_rel}
         elif t == "hotkey": 
-            self.result_slot = {"type": "hotkey", "keys": [k.strip().upper() for k in self.hotkey.text().strip().split("+") if k.strip()], "icon": icon_rel}
+            self.result_slot = {"type": "hotkey", "keys": keys, "icon": icon_rel}
         elif t == "goto_page": 
             self.result_slot = {"type": "goto_page", "page": int(self.goto_page.value()), "icon": icon_rel}
         
         self.accept()
 
 class MainWindow(QMainWindow):
-    def __init__(self):
+    def __init__(self, cfg: dict):
         super().__init__()
-        ensure_dirs()
         self.setWindowTitle("Switch Deck Configurator")
         self.cfg_path = DEFAULT_CONFIG_PATH
-        self.cfg = load_config(self.cfg_path)
+        self.cfg = cfg
 
         central = QWidget(); self.setCentralWidget(central); root = QVBoxLayout(central)
         
@@ -251,7 +327,12 @@ class MainWindow(QMainWindow):
         for t in self.tiles: t.setChecked(t is tb)
 
     def open_editor(self, tb: TileButton):
-        dlg = EditSlotDialog(self.current_page, tb.btn_id, get_slot(self.cfg, self.current_page, tb.btn_id), self)
+        slot = get_slot(self.cfg, self.current_page, tb.btn_id)
+        if slot and slot["type"] not in storage.ACTION_FIELDS:
+            QMessageBox.warning(self, "Ação desconhecida",
+                                "Esta versão não pode editar essa ação. Os dados foram preservados.")
+            return
+        dlg = EditSlotDialog(self.current_page, tb.btn_id, slot, self)
         if dlg.exec() == QDialog.Accepted: 
             set_slot(self.cfg, self.current_page, tb.btn_id, dlg.result_slot)
             self.refresh_ui()
@@ -269,18 +350,29 @@ class MainWindow(QMainWindow):
 
     def save_local_only(self):
         self.cfg["pc_ip"] = self.ip_input.text().strip()
-        save_config(self.cfg_path, self.cfg)
-        QMessageBox.information(self, "Salvo", "Configurações salvas na pasta local!")
+        if save_config(self.cfg_path, self.cfg):
+            QMessageBox.information(self, "Salvo", "Configurações salvas na pasta local!")
 
     def send_to_switch(self):
+        if storage.uses_numeric_keys(self.cfg["pages"]):
+            QMessageBox.warning(
+                self, "Exportação bloqueada — perfil legado",
+                "Este perfil usa números sem prefixo para páginas e botões. "
+                "O Switch e o Receiver da V1.0 exigem chaves como p1 e b1.\n\n"
+                "Você pode continuar editando e usar SAVE LOCAL. "
+                "Nenhum arquivo foi gravado ou convertido nesta tentativa de exportação."
+            )
+            return
         self.cfg["pc_ip"] = self.ip_input.text().strip()
-        save_config(self.cfg_path, self.cfg) # Salva local primeiro
+        if not save_config(self.cfg_path, self.cfg):
+            return
         
         folder = QFileDialog.getExistingDirectory(self, "Selecione a pasta do projeto no SD (ex: SD:/switch/streamdeck_proto)")
         if not folder: return
         
         # Salva o JSON no SD
-        save_config(os.path.join(folder, "config.json"), self.cfg)
+        if not save_config(os.path.join(folder, "config.json"), self.cfg):
+            return
         
         # Copia os ícones usados para a pasta icons do SD
         dst_icons_folder = os.path.join(folder, "icons")
@@ -294,8 +386,19 @@ class MainWindow(QMainWindow):
                     
         QMessageBox.information(self, "Sucesso", "Configuração e ícones copiados para o SD Card!")
 
-if __name__ == "__main__":
-    app = QApplication(sys.argv)
-    w = MainWindow()
+def run_editor(app):
+    cfg = load_for_editor(DEFAULT_CONFIG_PATH)
+    if cfg is None:
+        return 1
+    try:
+        ensure_dirs()
+    except OSError as exc:
+        QMessageBox.critical(None, "Erro de acesso",
+                             f"Não foi possível preparar as pastas de ícones.\n{exc}")
+        return 1
+    w = MainWindow(cfg)
     w.show()
-    sys.exit(app.exec())
+    return app.exec()
+
+if __name__ == "__main__":
+    sys.exit(run_editor(QApplication(sys.argv)))
