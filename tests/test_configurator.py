@@ -1,6 +1,7 @@
-"""Integração sem iniciar QApplication, abrir janelas ou usar o SD real."""
+"""Integração com mocks e componentes Qt isolados em modo offscreen."""
 
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -575,3 +576,423 @@ class ConfiguratorTests(unittest.TestCase):
         self.assertEqual(self.path.read_bytes(), original)
         self.assertEqual(self.window.cfg["current_page"], 5)
         self.messages.information.assert_called_once()
+
+
+@unittest.skipUnless(hasattr(ui.QApplication, "instance") and isinstance(ui.QApplication, type),
+                     "Requer PySide6 real")
+class OffscreenTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.enterClassContext(patch.dict(os.environ, QT_QPA_PLATFORM="offscreen"))
+        cls.app = ui.QApplication.instance() or ui.QApplication([])
+        if cls.app.platformName() != "offscreen":
+            raise unittest.SkipTest("O Qt já está em outro modo")
+
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.path = self.root / "config.json"
+        self.dest = self.root / "sd"
+        self.dest.mkdir()
+        self.enterContext(patch.multiple(ui, DEFAULT_CONFIG_PATH=str(self.path), APP_DIR=str(self.root),
+                                        ICONS_DIR=str(self.root / "icons"),
+                                        ASSETS_DIR=str(self.root / "assets_icons")))
+        self.messages = self.enterContext(patch.object(ui, "QMessageBox"))
+        self.dialog = self.enterContext(patch.object(ui, "QFileDialog"))
+        self.dialog.getExistingDirectory.return_value = str(self.dest)
+        self.window = self.make_window()
+
+    def make_window(self):
+        window = ui.MainWindow(ui.load_for_editor(self.path))
+        self.addCleanup(window.deleteLater)
+        return window
+
+    def status(self):
+        return self.window.statusBar().currentMessage()
+
+    def close_with(self, option):
+        from PySide6.QtGui import QCloseEvent
+        dialog = self.messages.return_value
+        buttons = [Mock(), Mock(), Mock()]
+        dialog.addButton.side_effect = buttons
+        dialog.clickedButton.return_value = None if option is None else buttons[option]
+        event = QCloseEvent()
+        self.window.closeEvent(event)
+        if dialog.exec.called:
+            dialog.setEscapeButton.assert_called_with(buttons[2])
+        return event.isAccepted()
+
+    def test_ip_signal_reversion(self):
+        self.assertEqual(self.window.windowTitle(), "Switch Deck Configurator")
+        self.window.ip_input.setText("127.0.0.1")
+        self.assertTrue(self.window.windowTitle().endswith(" *"))
+        self.assertIn("pendentes", self.status())
+        self.window.ip_input.setText(ui.DEFAULT_IP)
+        self.assertNotIn("*", self.window.windowTitle())
+
+    def test_visual_page_and_save(self):
+        self.window.page_buttons[4].click()
+        self.assertNotIn("*", self.window.windowTitle())
+        self.window.btn_save_local.click()
+        self.assertEqual(json.loads(self.path.read_bytes())["current_page"], 5)
+        self.assertIn("salva localmente", self.status())
+        self.assertTrue(self.close_with(None))
+        self.messages.return_value.exec.assert_not_called()
+
+    def test_close_clean(self):
+        self.assertTrue(self.close_with(None))
+        self.messages.assert_not_called()
+
+    def test_close_save(self):
+        self.window.ip_input.setText("127.0.0.1")
+        self.assertTrue(self.close_with(0))
+        self.assertEqual(json.loads(self.path.read_bytes())["pc_ip"], "127.0.0.1")
+        self.assertNotIn("*", self.window.windowTitle())
+
+    def test_close_cancel(self):
+        self.window.ip_input.setText("127.0.0.1")
+        self.assertFalse(self.close_with(2))
+        self.assertEqual(self.window.ip_input.text(), "127.0.0.1")
+        self.assertFalse(self.path.exists())
+
+    def test_close_dialog_dismissed(self):
+        self.window.ip_input.setText("127.0.0.1")
+        self.assertFalse(self.close_with(None))
+        self.assertFalse(self.path.exists())
+
+    def test_close_escape(self):
+        from PySide6.QtCore import QTimer
+        from PySide6.QtGui import QCloseEvent
+        from PySide6.QtTest import QTest
+        from PySide6.QtWidgets import QMessageBox
+        self.window.ip_input.setText("127.0.0.1")
+        event = QCloseEvent()
+        with patch.object(ui, "QMessageBox", QMessageBox):
+            QTimer.singleShot(0, lambda: QTest.keyClick(self.app.activeModalWidget(), ui.Qt.Key_Escape))
+            self.window.closeEvent(event)
+        self.assertFalse(event.isAccepted())
+        self.assertFalse(self.path.exists())
+        self.assertTrue(self.window.windowTitle().endswith("*"))
+
+    def test_close_failed_save(self):
+        self.window.ip_input.setText("invalid")
+        self.assertFalse(self.close_with(0))
+        self.assertFalse(self.path.exists())
+        self.assertIn("*", self.window.windowTitle())
+        self.messages.critical.assert_called_once()
+
+    def test_export_and_revert(self):
+        self.window.btn_send.click()
+        self.assertIn("Exportação concluída", self.status())
+        self.window.ip_input.setText("127.0.0.1")
+        self.assertIn("não exportadas", self.status())
+        self.window.ip_input.setText(ui.DEFAULT_IP)
+        self.assertIn("Exportação concluída", self.status())
+        self.assertNotIn("Exportação concluída", self.make_window().statusBar().currentMessage())
+
+    def test_cancel_export(self):
+        self.dialog.getExistingDirectory.return_value = ""
+        self.window.ip_input.setText("127.0.0.1")
+        self.window.send_to_switch()
+        self.assertIn("cancelada", self.status())
+        self.assertIn("*", self.window.windowTitle())
+        self.assertFalse(self.path.exists())
+
+    def test_failed_export_after_save(self):
+        self.window.send_to_switch()
+        exported = self.window.session.exported
+        self.window.ip_input.setText("127.0.0.1")
+        with patch.object(ui.sd_export, "publish_export", side_effect=ui.sd_export.ExportError("erro")):
+            self.window.send_to_switch()
+        self.assertEqual(exported, self.window.session.exported)
+        self.assertIn("salva localmente", self.status())
+        self.assertIn("incompleta", self.status())
+        self.assertNotIn("*", self.window.windowTitle())
+        self.assertTrue(self.close_with(None))
+
+    def test_profile_for_repair(self):
+        self.path.write_bytes(b'{"pc_ip":"","pages":{},"extra":[1]}')
+        self.window = self.make_window()
+        self.assertIn("para correção", self.status())
+        self.assertNotIn("*", self.window.windowTitle())
+        self.window.ip_input.setText("127.0.0.1")
+        self.window.save_local_only()
+        self.assertNotIn("para correção", self.status())
+        self.assertEqual(json.loads(self.path.read_bytes())["extra"], [1])
+
+    def prepare_icons(self):
+        source = self.root / "photo.png"
+        source.write_bytes(b"original")
+        self.ref = ui.import_icon(str(source))
+        for key in (1, 2):
+            ui.set_slot(self.window.cfg, 1, key, {"type": "goto_page", "page": 3, "icon": self.ref})
+        self.window.save_local_only()
+        source.write_bytes(b"changed")
+        return source
+
+    def test_shared_icon_discard(self):
+        source = self.prepare_icons()
+        before = self.path.read_bytes()
+        editor = ui.EditSlotDialog(1, 1, ui.get_slot(self.window.cfg, 1, 1))
+        editor.icon_path.setText(str(source))
+        editor.on_save()
+        with patch.object(ui, "EditSlotDialog", return_value=editor), patch.object(editor, "exec", return_value=ui.QDialog.Accepted):
+            self.window.open_editor(self.window.tiles[0])
+        self.assertIn("*", self.window.windowTitle())
+        self.assertNotEqual(self.ref, editor.result_slot["icon"])
+        self.assertEqual(ui.get_slot(self.window.cfg, 1, 2)["icon"], self.ref)
+        self.assertTrue(self.close_with(1))
+        self.assertEqual(self.path.read_bytes(), before)
+        for folder in ("icons", "assets_icons"):
+            self.assertEqual((self.root / folder / "photo.png").read_bytes(), b"original")
+
+    def test_cancel_icon_selection(self):
+        source = self.prepare_icons()
+        editor = ui.EditSlotDialog(1, 1, ui.get_slot(self.window.cfg, 1, 1))
+        self.dialog.getOpenFileName.return_value = (str(source), "")
+        editor.pick_icon()
+        editor.reject()
+        for folder in ("icons", "assets_icons"):
+            self.assertEqual(len(list((self.root / folder).iterdir())), 1)
+        self.assertEqual((self.root / self.ref).read_bytes(), b"original")
+
+    def test_icon_reuse_and_failed_save(self):
+        source = self.prepare_icons()
+        new = ui.import_icon(str(source))
+        self.assertEqual(new, ui.import_icon(str(source)))
+        ui.get_slot(self.window.cfg, 1, 1)["icon"] = new
+        self.window.refresh_status(check_icons=True)
+        with patch.object(ui.storage, "save_config_atomic", side_effect=ui.storage.StorageError("erro")):
+            self.window.save_local_only()
+        self.assertIn("*", self.window.windowTitle())
+        self.assertEqual((self.root / self.ref).read_bytes(), b"original")
+        self.assertEqual(json.loads(self.path.read_bytes())["pages"]["p1"]["b1"]["icon"], self.ref)
+
+    def edit_action(self, action, value):
+        slot = ui.get_slot(self.window.cfg, 1, 1)
+        editor = ui.EditSlotDialog(1, 1, slot)
+        editor.type_combo.setCurrentText(action)
+        if action == "goto_page":
+            editor.goto_page.setValue(value)
+        elif action == "hotkey":
+            editor.hotkey.setText(value)
+        editor.on_save()
+        with patch.object(ui, "EditSlotDialog", return_value=editor), \
+             patch.object(editor, "exec", return_value=ui.QDialog.Accepted):
+            self.window.open_editor(self.window.tiles[0])
+
+    def test_button_create_remove(self):
+        self.edit_action("hotkey", "CTRL+[PLUS]")
+        self.assertIn("*", self.window.windowTitle())
+        self.edit_action("empty", None)
+        self.assertNotIn("*", self.window.windowTitle())
+        self.assertTrue(self.close_with(None))
+
+    def test_action_reversal(self):
+        self.edit_action("goto_page", 3)
+        self.window.save_local_only()
+        self.edit_action("goto_page", 4)
+        self.assertIn("*", self.window.windowTitle())
+        self.edit_action("goto_page", 3)
+        self.assertNotIn("*", self.window.windowTitle())
+        self.edit_action("hotkey", "CTRL+[PLUS]")
+        self.window.save_local_only()
+        self.edit_action("hotkey", "CTRL+SHIFT+Z")
+        self.assertIn("*", self.window.windowTitle())
+        self.edit_action("hotkey", "CTRL+[PLUS]")
+        self.assertNotIn("*", self.window.windowTitle())
+
+    def test_full_window_no_polling_or_hash_on_typing(self):
+        for page in range(1, 11):
+            for key in range(1, 16):
+                ui.set_slot(self.window.cfg, page, key, {"type": "goto_page", "page": page})
+        self.window.page_buttons[9].click()
+        self.window.send_to_switch()
+        data = json.loads((self.dest / "config.json").read_bytes())
+        self.assertEqual(data["current_page"], 10)
+        self.assertEqual(sum(map(len, data["pages"].values())), 150)
+        with patch.object(ui.sd_export, "_digest") as digest, patch.object(Path, "open") as opened:
+            for n in range(50):
+                self.window.ip_input.setText(f"127.0.0.{n}")
+            self.window.ip_input.setText(ui.DEFAULT_IP)
+            digest.assert_not_called()
+            opened.assert_not_called()
+        self.assertNotIn("*", self.window.windowTitle())
+        self.assertIn("Exportação concluída", self.status())
+
+    def test_failed_import_keeps_editor_open(self):
+        editor = ui.EditSlotDialog(1, 1, {"type": "goto_page", "page": 3})
+        editor.icon_path.setText(str(self.root / "absent.png"))
+        editor.on_save()
+        self.messages.warning.assert_called_once()
+        self.assertNotEqual(editor.result(), ui.QDialog.Accepted)
+        self.assertIsNone(editor.result_slot)
+
+    def test_export_renamed_icon_no_hash_per_key(self):
+        self.prepare_icons()
+        (self.dest / "icons").mkdir()
+        (self.dest / self.ref).write_bytes(b"collision")
+        self.window.send_to_switch()
+        sd = json.loads((self.dest / "config.json").read_bytes())
+        self.assertNotEqual(sd["pages"]["p1"]["b1"]["icon"], self.ref)
+        self.assertIn("Exportação concluída", self.status())
+        with patch.object(ui.sd_export, "_digest") as digest:
+            self.window.ip_input.setText("127.0.0.1")
+            self.window.ip_input.setText(ui.DEFAULT_IP)
+            digest.assert_not_called()
+        self.assertIn("Exportação concluída", self.status())
+        (self.root / self.ref).write_bytes(b"edited externally")
+        self.window.save_local_only()
+        self.assertIn("não exportadas", self.status())
+
+    def interrupt_export(self):
+        self.window.send_to_switch()
+        self.assertIn("Exportação concluída", self.status())
+        self.window.ip_input.setText("127.0.0.1")
+        with patch.object(ui.sd_export, "_finish", side_effect=OSError("interrompida")):
+            self.window.send_to_switch()
+        self.assertEqual(json.loads((self.dest / "config.json").read_bytes())["pc_ip"], "127.0.0.1")
+        self.assertTrue((self.dest / ui.sd_export.MARKER).exists())
+        self.assertNotIn("*", self.window.windowTitle())
+
+    def assert_pending(self):
+        self.assertIn("recuperação pendente", self.status().lower())
+        self.assertNotIn("Exportação concluída", self.status())
+
+    def test_ux02_revert_and_save_local(self):
+        self.interrupt_export()
+        self.window.ip_input.setText(ui.DEFAULT_IP)
+        self.window.save_local_only()
+        self.assertEqual(json.loads(self.path.read_bytes())["pc_ip"], ui.DEFAULT_IP)
+        self.assertEqual(json.loads((self.dest / "config.json").read_bytes())["pc_ip"], "127.0.0.1")
+        self.assert_pending()
+        self.assertNotIn("*", self.window.windowTitle())
+        self.assertTrue(self.close_with(None))
+
+    def test_ux02_pending_after_ip_edit(self):
+        self.interrupt_export()
+        self.assert_pending()
+        self.window.ip_input.setText("10.0.0.2")
+        self.assert_pending()
+        self.assertIn("*", self.window.windowTitle())
+        self.window.ip_input.setText(ui.DEFAULT_IP)
+        self.assert_pending()
+        self.assertIn("*", self.window.windowTitle())
+
+    def test_ux02_pending_after_button_edit(self):
+        self.interrupt_export()
+        self.edit_action("goto_page", 2)
+        self.assert_pending()
+        self.assertIn("*", self.window.windowTitle())
+        self.edit_action("empty", None)
+        self.assert_pending()
+        self.assertNotIn("*", self.window.windowTitle())
+
+    def test_ux02_verified_retry(self):
+        self.interrupt_export()
+        self.window.send_to_switch()
+        self.assertIn("Exportação concluída nesta sessão", self.status())
+        self.assertNotIn("pendente", self.status())
+        self.assertFalse((self.dest / ui.sd_export.MARKER).exists())
+
+    def test_ux02_other_destination(self):
+        self.interrupt_export()
+        other = self.root / "outro"
+        other.mkdir()
+        self.dialog.getExistingDirectory.return_value = str(other)
+        self.window.send_to_switch()
+        self.assert_pending()
+        self.assertIn(other.name, self.status())
+        self.assertIn(self.dest.name, self.status())
+        tooltip = self.window.statusBar().toolTip()
+        self.assertIn(str(other.resolve()), tooltip)
+        self.assertIn(str(self.dest.resolve()), tooltip)
+        self.assertTrue((self.dest / ui.sd_export.MARKER).exists())
+        self.dialog.getExistingDirectory.return_value = str(self.dest)
+        self.window.send_to_switch()
+        self.assertIn("Exportação concluída", self.status())
+        self.assertNotIn("pendente", self.status())
+
+    def test_ux02_cancel_preserves_success(self):
+        self.window.send_to_switch()
+        self.dialog.getExistingDirectory.return_value = ""
+        self.window.send_to_switch()
+        self.assertIn("cancelada", self.status())
+        self.window.save_local_only()
+        self.assertIn("Exportação concluída", self.status())
+
+    def test_ux02_cancel_does_not_clear_pending(self):
+        self.interrupt_export()
+        self.dialog.getExistingDirectory.return_value = ""
+        self.window.send_to_switch()
+        self.assertIn("cancelada", self.status())
+        self.assert_pending()
+
+    def test_ux02_preserved_destination(self):
+        self.window.send_to_switch()
+        old = (self.dest / "config.json").read_bytes()
+        self.window.ip_input.setText("127.0.0.1")
+        with patch.object(ui.sd_export, "_publish_config", side_effect=PermissionError()):
+            self.window.send_to_switch()
+        self.assertEqual((self.dest / "config.json").read_bytes(), old)
+        self.assertFalse((self.dest / ui.sd_export.MARKER).exists())
+        self.window.ip_input.setText(ui.DEFAULT_IP)
+        self.window.save_local_only()
+        self.assertIn("Exportação concluída", self.status())
+
+    def test_ux02_uncertain_without_marker(self):
+        self.window.send_to_switch()
+        with patch.object(ui.sd_export, "publish_export", side_effect=ui.sd_export.ExportError("incerta")):
+            self.window.send_to_switch()
+        self.window.save_local_only()
+        self.assertNotIn("Exportação concluída", self.status())
+        self.assertIn("não confirmado", self.status())
+
+    def test_ux02_preserved_external_change(self):
+        self.window.send_to_switch()
+        target = self.dest / "config.json"
+        changed = json.loads(target.read_bytes())
+        changed["pc_ip"] = "10.0.0.2"
+        target.write_text(json.dumps(changed), encoding="utf-8")
+        with patch.object(ui.sd_export, "_publish_config", side_effect=PermissionError()):
+            self.window.send_to_switch()
+        self.window.save_local_only()
+        self.assertEqual(json.loads(target.read_bytes()), changed)
+        self.assertNotIn("Exportação concluída", self.status())
+        self.assertIn("não confirmado", self.status())
+
+    def test_ux03_local_save_after_export_to_other_destination(self):
+        self.interrupt_export()
+        other = self.root / "preparo"
+        other.mkdir()
+        self.dialog.getExistingDirectory.return_value = str(other)
+        self.window.btn_send.click()
+        self.assertNotIn("não exportadas", self.status())
+        self.window.ip_input.setText("10.0.0.2")
+        self.assertIn("Alterações locais pendentes", self.status())
+        self.window.btn_save_local.click()
+        self.assertNotIn("*", self.window.windowTitle())
+        self.assertIn("Configuração salva localmente", self.status())
+        self.assertIn("Alterações ainda não exportadas", self.status())
+        self.assert_pending()
+        for folder in (self.dest, other):
+            self.assertIn(str(folder.resolve()), self.window.statusBar().toolTip())
+        self.assertEqual(json.loads(self.path.read_bytes())["pc_ip"], "10.0.0.2")
+        self.assertEqual(json.loads((other / "config.json").read_bytes())["pc_ip"], "127.0.0.1")
+        self.window.ip_input.setText("127.0.0.1")
+        self.window.btn_save_local.click()
+        self.assertNotIn("não exportadas", self.status())
+        self.assert_pending()
+        self.assertTrue((self.dest / ui.sd_export.MARKER).exists())
+
+    def test_ux02_two_interrupted_destinations(self):
+        self.interrupt_export()
+        other = self.root / "outro"
+        other.mkdir()
+        self.dialog.getExistingDirectory.return_value = str(other)
+        with patch.object(ui.sd_export, "_finish", side_effect=OSError("interrompida")):
+            self.window.send_to_switch()
+        self.assertEqual(self.status().count("Recuperação pendente"), 2)
+        self.window.send_to_switch()
+        self.assertEqual(self.status().count("Recuperação pendente"), 1)
+        self.assertTrue((self.dest / ui.sd_export.MARKER).exists())
+        self.assertFalse((other / ui.sd_export.MARKER).exists())

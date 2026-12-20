@@ -1,13 +1,15 @@
 import os
-import shutil
+from copy import deepcopy
 import sys
 import re
 from pathlib import Path
 
 if __package__:
+    from .config_state import DEFAULT_IP, Session
     from . import config_storage as storage
     from . import sd_export
 else:
+    from config_state import DEFAULT_IP, Session
     import config_storage as storage
     import sd_export
 
@@ -38,7 +40,7 @@ def ensure_dirs():
     os.makedirs(ICONS_DIR, exist_ok=True)
 
 def empty_config():
-    return {"pc_ip": "192.168.15.56", "current_page": 1, "pages": {}}
+    return {"pc_ip": DEFAULT_IP, "current_page": 1, "pages": {}}
 
 LOAD_ERRORS = {
     storage.LoadStatus.MISSING: "O arquivo de configuração não foi encontrado.",
@@ -128,7 +130,7 @@ def save_config(path, cfg, expected_hash):
 def local_candidate(window):
     candidate = window.cfg.copy()
     ip = window.ip_input.text()
-    if ip != candidate.get("pc_ip", "192.168.15.56"):
+    if ip != candidate.get("pc_ip", DEFAULT_IP):
         candidate["pc_ip"] = ip.strip()
     return candidate
 
@@ -141,6 +143,8 @@ def save_local(window, candidate=None):
         return False
     window.cfg = candidate
     window.config_hash = digest
+    window.session.save(candidate)
+    window.refresh_status(check_icons=True)
     return True
 
 
@@ -169,20 +173,39 @@ def normalize_icon_dest_name(src_path: str) -> str:
     base = re.sub(r"[^a-z0-9_.-]", "_", os.path.basename(src_path).lower())
     return base
 
+def _store_icon(folder, source, name, digest):
+    sd_export._plain(folder)
+    size = source.stat().st_size
+    occupied = set()
+    for item in sorted(folder.iterdir(), key=lambda p: (p.name != name, p.name)):
+        occupied.add(item.name.casefold())
+        if item.suffix.lower() != source.suffix.lower() or not sd_export._fits(item):
+            continue
+        try:
+            sd_export._plain(item)
+            if item.is_file() and item.stat().st_size == size and sd_export._digest(item) == digest:
+                return item.name
+        except (OSError, sd_export.ExportError):
+            continue
+    free = sd_export._free_name(folder, Path(name), digest, occupied)
+    icon = sd_export.Icon(source, folder / free, digest, False)
+    sd_export._copy(icon, lambda: sd_export._plain(folder))
+    return free
+
+
 def import_icon(src_path: str) -> str:
-    if not src_path or not os.path.exists(src_path): return ""
+    """Publique cópias imutáveis. Descartar o perfil nunca exige apagar arquivos."""
+    source = Path(src_path)
+    if not source.is_file() or not source.stat().st_size:
+        raise ValueError("Selecione um arquivo de imagem existente e não vazio.")
+    digest = sd_export._digest(source)
     ensure_dirs()
     name = normalize_icon_dest_name(src_path)
-    dst_assets = os.path.join(ASSETS_DIR, name)
-    dst_icons = os.path.join(ICONS_DIR, name)
-    
-    # Só copia se o destino for diferente da origem
-    if os.path.abspath(src_path) != os.path.abspath(dst_assets): 
-        shutil.copy2(src_path, dst_assets)
-    if os.path.abspath(src_path) != os.path.abspath(dst_icons): 
-        shutil.copy2(src_path, dst_icons)
-    
-    return f"icons/{name}"
+    if name.endswith(".") or Path(name).is_reserved():
+        name = f"icon-{digest}.png"
+    published = _store_icon(Path(ICONS_DIR), source, name, digest)
+    _store_icon(Path(ASSETS_DIR), source, published, digest)
+    return f"icons/{published}"
 
 def icon_abs_from_rel(icon_rel: str) -> str:
     if not icon_rel: return ""
@@ -240,6 +263,7 @@ class EditSlotDialog(QDialog):
         self.hotkey.setToolTip("Use [PLUS] para a tecla de adição, por exemplo CTRL+[PLUS].")
         self.original_keys = None
         self.original_icon = slot.get("icon") if slot else ""
+        self.original_action = slot or {}
         self.goto_page = QSpinBox()
         self.goto_page.setRange(1, MAX_PAGES)
         
@@ -321,7 +345,11 @@ class EditSlotDialog(QDialog):
         if self.icon_path.text() == (self.original_icon or ""):
             icon_rel = self.original_icon
         elif os.path.isabs(raw_icon):
-            icon_rel = import_icon(raw_icon)
+            try:
+                icon_rel = import_icon(raw_icon)
+            except (OSError, ValueError, storage.StorageError, sd_export.ExportError) as exc:
+                QMessageBox.warning(self, "Não foi possível importar o ícone", str(exc))
+                return
         else:
             icon_rel = raw_icon.replace("\\", "/")
 
@@ -334,6 +362,11 @@ class EditSlotDialog(QDialog):
             self.result_slot = {"type": "hotkey", "keys": keys, "icon": icon_rel}
         elif t == "goto_page": 
             self.result_slot = {"type": "goto_page", "page": int(self.goto_page.value()), "icon": icon_rel}
+        if t in ("open_app", "open_url"):
+            field = storage.ACTION_FIELDS[t]
+            text = self.app_path.text() if t == "open_app" else self.url.text()
+            if text == self.original_action.get(field):
+                self.result_slot[field] = text
         if icon_rel is None:
             self.result_slot.pop("icon")
 
@@ -342,9 +375,10 @@ class EditSlotDialog(QDialog):
 class MainWindow(QMainWindow):
     def __init__(self, profile: storage.LoadResult):
         super().__init__()
-        self.setWindowTitle("Switch Deck Configurator")
         self.cfg_path = DEFAULT_CONFIG_PATH
-        self.cfg = profile.config
+        self.cfg = deepcopy(profile.config)
+        self.session = Session(self.cfg, repair=profile.status == storage.LoadStatus.INCOMPLETE,
+                               new=profile.status == storage.LoadStatus.MISSING)
         self.config_hash = profile.digest
 
         central = QWidget(); self.setCentralWidget(central); root = QVBoxLayout(central)
@@ -359,7 +393,7 @@ class MainWindow(QMainWindow):
             
         top.addStretch(1)
         top.addWidget(QLabel("PC IP:")); self.ip_input = QLineEdit()
-        self.ip_input.setText(self.cfg.get("pc_ip", "192.168.15.56"))
+        self.ip_input.setText(self.cfg.get("pc_ip", DEFAULT_IP))
         self.ip_input.setFixedWidth(120); top.addWidget(self.ip_input)
         
         self.btn_save_local = QPushButton("SAVE LOCAL")
@@ -384,7 +418,55 @@ class MainWindow(QMainWindow):
 
         root.addWidget(grid_box)
         self.current_page = int(self.cfg.get("current_page", 1))
+        self.ip_input.textChanged.connect(self.edited)
         self.refresh_ui()
+        self.refresh_status()
+
+    def edited(self):
+        self.session.outcome = ""
+        self.refresh_status()
+
+    def refresh_status(self, *, check_icons=False, changed_icon=None):
+        # Releia todos os ícones somente em salvamentos explícitos. Uma edição
+        # precisa conferir no máximo uma imagem e o campo de IP não faz E/S.
+        if self.session.exported is not None and (check_icons or changed_icon):
+            refs = ({slot["icon"] for buttons in self.cfg["pages"].values()
+                     for slot in buttons.values() if slot.get("icon")}
+                    if check_icons else {changed_icon})
+            if check_icons:
+                self.session.icons.clear()
+            for ref in refs:
+                try:
+                    root = Path(self.cfg_path).parent
+                    self.session.icons[ref] = sd_export._digest(sd_export._source_icon(root, ref))
+                except (OSError, ValueError, RuntimeError, sd_export.ExportError):
+                    self.session.icons[ref] = None
+        dirty, status = self.session.status(local_candidate(self))
+        self.setWindowTitle("Switch Deck Configurator" + (" *" if dirty else ""))
+        self.statusBar().showMessage(status)
+        self.statusBar().setToolTip("\n".join(self.session.destination_labels(full=True)))
+
+    def export_status(self, message):
+        self.session.outcome = message
+        self.refresh_status()
+
+    def closeEvent(self, event):
+        if not self.session.dirty(local_candidate(self)):
+            event.accept()
+            return
+        event.ignore()
+        dialog = QMessageBox(self)
+        dialog.setWindowTitle("Alterações não salvas")
+        dialog.setText("Salvar as alterações locais antes de fechar?")
+        save = dialog.addButton("Salvar", QMessageBox.AcceptRole)
+        discard = dialog.addButton("Descartar", QMessageBox.DestructiveRole)
+        cancel = dialog.addButton("Cancelar", QMessageBox.RejectRole)
+        dialog.setDefaultButton(cancel)
+        dialog.setEscapeButton(cancel)
+        dialog.exec()
+        clicked = dialog.clickedButton()
+        if clicked is discard or (clicked is save and save_local(self)):
+            event.accept()
 
     def set_page(self, page: int): 
         self.current_page = page
@@ -404,6 +486,8 @@ class MainWindow(QMainWindow):
         if dlg.exec() == QDialog.Accepted: 
             set_slot(self.cfg, self.current_page, tb.btn_id, dlg.result_slot)
             self.refresh_ui()
+            self.session.outcome = ""
+            self.refresh_status(changed_icon=(dlg.result_slot or {}).get("icon"))
 
     def refresh_ui(self):
         for i, b in enumerate(self.page_buttons, start=1): 
@@ -422,6 +506,7 @@ class MainWindow(QMainWindow):
 
     def send_to_switch(self):
         if storage.uses_numeric_keys(self.cfg["pages"]):
+            self.export_status("Exportação incompleta")
             QMessageBox.warning(
                 self, "Exportação bloqueada — perfil legado",
                 "Este perfil usa números sem prefixo para páginas e botões. "
@@ -435,21 +520,42 @@ class MainWindow(QMainWindow):
             storage._serialize(candidate)
             storage._check_current(Path(self.cfg_path), self.config_hash)
         except storage.StorageError as exc:
+            self.export_status("Exportação incompleta")
             QMessageBox.critical(self, "Exportação bloqueada", str(exc))
             return
 
         folder = QFileDialog.getExistingDirectory(self, "Selecione a pasta do projeto no SD (ex: SD:/switch/streamdeck_proto)")
         if not folder:
+            self.export_status("Exportação cancelada")
             QMessageBox.information(self, "Exportação cancelada", "Nenhum arquivo foi gravado.")
             return
         saved = False
+        destination = None
         try:
             plan = sd_export.prepare_export(os.path.dirname(self.cfg_path), folder, candidate)
+            destination = (plan.root, plan.identity)
+            if plan.marker is not None:
+                self.session.interrupted(destination, pending=True)
+            else:
+                self.session.check_previous(destination, plan.current.config, plan.fallback_icons)
             if not save_local(self, candidate):
+                self.export_status("Exportação incompleta")
                 return
             saved = True
             resumed = sd_export.publish_export(plan)
         except sd_export.ExportError as exc:
+            # O preparo é somente leitura. Após iniciar a publicação, só uma
+            # preservação comprovada mantém a confiança no resultado anterior.
+            if exc.pending or (saved and not exc.preserved):
+                if destination is None:
+                    path = Path(folder)
+                    try:
+                        path = path.resolve(strict=True)
+                        destination = (path, sd_export._identity(path))
+                    except (OSError, RuntimeError):
+                        destination = (path, None)
+                self.session.interrupted(destination, pending=exc.pending)
+            self.export_status("Exportação incompleta")
             local = "Configuração local salva." if saved else "O perfil local não foi salvo."
             title = "Exportação incompleta"
             detail = str(exc)
@@ -460,6 +566,16 @@ class MainWindow(QMainWindow):
                 detail += "\nA configuração anterior do destino foi preservada ou restaurada."
             QMessageBox.critical(self, title, f"{local}\n{detail}")
             return
+        # O SD pode usar outros nomes. Relacione cada botão ao hash verificado.
+        by_name = {icon.destination.name: icon.digest for icon in plan.icons}
+        hashes = {}
+        for page, buttons in candidate["pages"].items():
+            for key, slot in buttons.items():
+                if slot.get("icon"):
+                    exported = plan.config["pages"][page][key]["icon"]
+                    hashes[slot["icon"]] = by_name[Path(exported).name]
+        self.session.export(candidate, hashes, destination)
+        self.refresh_status()
         message = "Configuração local salva. JSON e ícones verificados no destino."
         if resumed:
             message += "\nExportação interrompida anteriormente recuperada."
