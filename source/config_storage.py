@@ -146,6 +146,10 @@ def uses_numeric_keys(pages):
 
 
 def describe_error(exc):
+    if exc.errno == errno.EROFS or getattr(exc, "winerror", None) == 19:
+        return "Dispositivo protegido contra gravação."
+    if exc.errno in (errno.ENODEV, errno.EIO) or getattr(exc, "winerror", None) in (21, 1167):
+        return "Dispositivo indisponível. Reconecte a mídia original e verifique a pasta."
     if getattr(exc, "winerror", None) in (32, 33) or exc.errno == errno.EBUSY:
         return "Arquivo em uso. Feche o programa que o está utilizando."
     if exc.errno == errno.ENOSPC or getattr(exc, "winerror", None) in (39, 112):
@@ -227,10 +231,12 @@ def _writer_lock(path):
 
 
 @contextmanager
-def _staged(path, data, *, check_json=True):
+def _staged(path, data, *, check_json=True, guard=None):
     """Entrega o temporário fechado e verificado, no mesmo volume do destino."""
     temp = None
     try:
+        if guard:
+            guard()
         with tempfile.NamedTemporaryFile(dir=path.parent, prefix=f".{path.name}.",
                                          suffix=".tmp", delete=False) as stream:
             temp = Path(stream.name)
@@ -247,6 +253,8 @@ def _staged(path, data, *, check_json=True):
         yield temp
     finally:
         if temp is not None:
+            if guard:
+                guard()
             temp.unlink(missing_ok=True)
 
 
@@ -270,8 +278,10 @@ def _check_current(path, expected_hash):
     return current
 
 
-def _publish(temp, path, expected_hash):
+def _publish(temp, path, expected_hash, guard=None):
     _check_current(path, expected_hash)
+    if guard:
+        guard()
     if expected_hash is None:
         _publish_new(temp, path)
     else:
@@ -292,16 +302,18 @@ def _serialize(cfg):
         raise StorageError(f"Não foi possível validar ou serializar o perfil. {exc}") from exc
 
 
-def _preserve(path, raw, label):
+def _preserve(path, raw, label, guard=None):
     """Cria uma cópia exclusiva, inclusive de bytes que não formam JSON válido."""
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     archive = path.with_name(f"{path.stem}.{label}-{stamp}-{uuid4().hex}{path.suffix}")
-    with _staged(archive, raw, check_json=False) as copy:
+    with _staged(archive, raw, check_json=False, guard=guard) as copy:
+        if guard:
+            guard()
         _publish_new(copy, archive)
     return archive
 
 
-def _rotate_and_publish(path, current, temp, old_backup):
+def _rotate_and_publish(path, current, temp, old_backup, guard=None):
     """Duas substituições independentes, com reversão em falhas tratáveis.
 
     Uma queda de energia pode interromper a sequência e deixar a geração
@@ -311,13 +323,13 @@ def _rotate_and_publish(path, current, temp, old_backup):
     rollback = None
     try:
         if old_backup.raw is not None:
-            rollback = _preserve(backup, old_backup.raw, "rollback")
-        with _staged(backup, current.raw) as previous:
+            rollback = _preserve(backup, old_backup.raw, "rollback", guard)
+        with _staged(backup, current.raw, guard=guard) as previous:
             _check_current(path, current.digest)
-            _publish(previous, backup, old_backup.digest)
+            _publish(previous, backup, old_backup.digest, guard)
     except (OSError, StorageError) as exc:
         if rollback is not None:
-            _discard_copy(rollback, old_backup.digest)
+            _discard_copy(rollback, old_backup.digest, guard)
         if isinstance(exc, ConflictError):
             raise
         detail = describe_error(exc) if isinstance(exc, OSError) else str(exc)
@@ -325,13 +337,13 @@ def _rotate_and_publish(path, current, temp, old_backup):
 
     try:
         _check_current(backup, current.digest)
-        _publish(temp, path, current.digest)
+        _publish(temp, path, current.digest, guard)
     except (OSError, StorageError) as failure:
         # Sem geração anterior, o novo .bak é a cópia válida do original.
         if rollback is not None:
             try:
                 _check_current(rollback, old_backup.digest)
-                _publish(rollback, backup, current.digest)
+                _publish(rollback, backup, current.digest, guard)
             except (OSError, StorageError) as restore_error:
                 reason = describe_error(failure) if isinstance(failure, OSError) else str(failure)
                 raise StorageError(
@@ -341,13 +353,15 @@ def _rotate_and_publish(path, current, temp, old_backup):
                 ) from restore_error
         raise
     if rollback is not None:
-        _discard_copy(rollback, old_backup.digest)
+        _discard_copy(rollback, old_backup.digest, guard)
 
 
-def _discard_copy(path, digest):
+def _discard_copy(path, digest, guard=None):
     # Limpeza posterior não deve invalidar uma publicação já concluída.
     try:
         _check_current(path, digest)
+        if guard:
+            guard()
         path.unlink()
     except (OSError, StorageError):
         pass  # Arquivo alterado ou em uso: preservar para conferência manual.
@@ -357,32 +371,42 @@ def save_config_atomic(path, cfg, *, expected_hash: str | None) -> str:
     """None indica que o destino estava ausente. Retorna o hash efetivamente salvo."""
     path = Path(path)
     data = _serialize(cfg)
-    stage = "reservar a configuração"
-    try:
-        with _writer_lock(path):
-            current = _check_current(path, expected_hash)
-            if current.status not in (LoadStatus.MISSING, LoadStatus.VALID, LoadStatus.INCOMPLETE):
-                raise StorageError(f"Configuração inválida. Gravação bloqueada. {current.detail}")
-            # A ordem dos campos não é uma edição. Diferencie também true de 1.
-            if current.status == LoadStatus.VALID and current.config == cfg:
-                if json.dumps(current.config, sort_keys=True) == json.dumps(cfg, sort_keys=True):
-                    return current.digest
+    with _writer_lock(path):
+        return _save_locked(path, cfg, data, expected_hash)
 
+
+def _same_config(first, second):
+    # A ordem dos campos não é uma edição. Diferencie também true de 1.
+    return first == second and json.dumps(first, sort_keys=True) == json.dumps(second, sort_keys=True)
+
+
+def _save_locked(path, cfg, data, expected_hash, *, guard=None, expected_backup=None):
+    """Publica dados já serializados sob a trava do destino, inclusive na exportação."""
+    stage = "verificar a configuração"
+    try:
+        current = _check_current(path, expected_hash)
+        if current.status not in (LoadStatus.MISSING, LoadStatus.VALID, LoadStatus.INCOMPLETE):
+            raise StorageError(f"Configuração inválida. Gravação bloqueada. {current.detail}")
+        if current.status == LoadStatus.VALID and _same_config(current.config, cfg):
+            return current.digest
+
+        if current.status == LoadStatus.VALID:
+            old_backup = load_config(backup_path(path))
+            if old_backup.status in (LoadStatus.PERMISSION_DENIED, LoadStatus.READ_ERROR):
+                raise StorageError(f"Falha ao ler o backup anterior. {old_backup.detail}")
+            if expected_backup is not None and old_backup.digest != expected_backup.digest:
+                raise ConflictError("Alteração externa no backup durante a exportação.")
+        stage = "gravar o arquivo temporário"
+        with _staged(path, data, guard=guard) as temp:
             if current.status == LoadStatus.VALID:
-                old_backup = load_config(backup_path(path))
-                if old_backup.status in (LoadStatus.PERMISSION_DENIED, LoadStatus.READ_ERROR):
-                    raise StorageError(f"Falha ao ler o backup anterior. {old_backup.detail}")
-            stage = "gravar o arquivo temporário"
-            with _staged(path, data) as temp:
-                if current.status == LoadStatus.VALID:
-                    stage = "substituir o arquivo"
-                    _rotate_and_publish(path, current, temp, old_backup)
-                else:
-                    if current.status == LoadStatus.INCOMPLETE:
-                        stage = "preservar o perfil incompleto"
-                        _preserve(path, current.raw, "incomplete")
-                    stage = "substituir o arquivo" if expected_hash else "criar o arquivo"
-                    _publish(temp, path, expected_hash)
+                stage = "substituir o arquivo"
+                _rotate_and_publish(path, current, temp, old_backup, guard)
+            else:
+                if current.status == LoadStatus.INCOMPLETE:
+                    stage = "preservar o perfil incompleto"
+                    _preserve(path, current.raw, "incomplete")
+                stage = "substituir o arquivo" if expected_hash else "criar o arquivo"
+                _publish(temp, path, expected_hash, guard)
         return hashlib.sha256(data).hexdigest()
     except OSError as exc:
         raise StorageError(f"Falha ao {stage}. {describe_error(exc)}") from exc

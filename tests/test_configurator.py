@@ -21,6 +21,38 @@ class ConfiguratorTests(unittest.TestCase):
         self.window = Mock(cfg_path=str(self.path), cfg=ui.empty_config(), config_hash=None)
         self.window.ip_input.text.return_value = "127.0.0.1"
 
+    def test_cancel_destination(self):
+        self.dialog.getExistingDirectory.return_value = ""
+        ui.MainWindow.send_to_switch(self.window)
+        self.assertFalse(self.path.exists())
+        self.assertIn("cancelada", self.messages.information.call_args.args[1])
+
+    def test_missing_icons_before_local_save(self):
+        folder = self.path.parent / "preparo"
+        folder.mkdir()
+        self.dialog.getExistingDirectory.return_value = str(folder)
+        self.window.cfg["pages"] = {"p2": {"b3": {"type": "hotkey", "keys": ["A"], "icon": "icons/x.png"}}}
+        ui.MainWindow.send_to_switch(self.window)
+        self.assertIn("Página 2, botão 3 — icons/x.png", self.messages.critical.call_args.args[2])
+        self.assertFalse(self.path.exists())
+        self.assertEqual(list(folder.iterdir()), [])
+        self.messages.information.assert_not_called()
+
+    def test_export_failure_after_local_save(self):
+        folder = self.path.parent / "preparo"
+        folder.mkdir()
+        self.dialog.getExistingDirectory.return_value = str(folder)
+        for pending in (False, True):
+            error = ui.sd_export.ExportError("Falha", pending=pending, preserved=not pending)
+            with self.subTest(pending=pending), patch.object(ui.sd_export, "publish_export", side_effect=error):
+                ui.MainWindow.send_to_switch(self.window)
+                _, title, message = self.messages.critical.call_args.args
+                self.assertTrue(self.path.is_file())
+                self.assertIn("local salva", message)
+                self.assertIn("incompleta", title)
+                self.assertIn("reconecte" if pending else "preservada", message)
+                self.messages.information.assert_not_called()
+
     def test_first_use(self):
         self.assertEqual(ui.load_for_editor(self.path).config, ui.empty_config())
         self.assertFalse(self.path.exists())

@@ -2,11 +2,14 @@ import os
 import shutil
 import sys
 import re
+from pathlib import Path
 
 if __package__:
     from . import config_storage as storage
+    from . import sd_export
 else:
     import config_storage as storage
+    import sd_export
 
 from PySide6.QtCore import Qt, QSize
 from PySide6.QtGui import QIcon
@@ -122,11 +125,17 @@ def save_config(path, cfg, expected_hash):
         return None
 
 
-def save_local(window):
+def local_candidate(window):
     candidate = window.cfg.copy()
     ip = window.ip_input.text()
     if ip != candidate.get("pc_ip", "192.168.15.56"):
         candidate["pc_ip"] = ip.strip()
+    return candidate
+
+
+def save_local(window, candidate=None):
+    if candidate is None:
+        candidate = local_candidate(window)
     digest = save_config(window.cfg_path, candidate, window.config_hash)
     if digest is None:
         return False
@@ -180,13 +189,6 @@ def icon_abs_from_rel(icon_rel: str) -> str:
     icon_rel = icon_rel.replace("\\", "/")
     # Resolve o caminho absoluto baseado no APP_DIR atualizado
     return os.path.normpath(os.path.join(APP_DIR, icon_rel))
-
-def iter_used_icons(cfg: dict):
-    for page_obj in cfg.get("pages", {}).values():
-        if isinstance(page_obj, dict):
-            for slot in page_obj.values():
-                if isinstance(slot, dict) and slot.get("icon"): 
-                    yield slot["icon"]
 
 def format_hotkey(keys: list[str]) -> str:
     return "+".join("[PLUS]" if key == "+" else key for key in keys)
@@ -428,33 +430,40 @@ class MainWindow(QMainWindow):
                 "Nenhum arquivo foi gravado ou convertido nesta tentativa de exportação."
             )
             return
-        if not save_local(self):
+        candidate = local_candidate(self)
+        try:
+            storage._serialize(candidate)
+            storage._check_current(Path(self.cfg_path), self.config_hash)
+        except storage.StorageError as exc:
+            QMessageBox.critical(self, "Exportação bloqueada", str(exc))
             return
-        
+
         folder = QFileDialog.getExistingDirectory(self, "Selecione a pasta do projeto no SD (ex: SD:/switch/streamdeck_proto)")
-        if not folder: return
-        
-        # O SD tem seu próprio histórico. A cópia de ícones continua separada.
-        target = os.path.join(folder, "config.json")
-        destination = storage.load_config(target)
-        if destination.status not in (storage.LoadStatus.MISSING, storage.LoadStatus.VALID):
-            QMessageBox.critical(self, "Gravação bloqueada",
-                                 f"{target}\n{LOAD_ERRORS[destination.status]}\n{destination.detail}")
+        if not folder:
+            QMessageBox.information(self, "Exportação cancelada", "Nenhum arquivo foi gravado.")
             return
-        if not save_config(target, self.cfg, destination.digest):
+        saved = False
+        try:
+            plan = sd_export.prepare_export(os.path.dirname(self.cfg_path), folder, candidate)
+            if not save_local(self, candidate):
+                return
+            saved = True
+            resumed = sd_export.publish_export(plan)
+        except sd_export.ExportError as exc:
+            local = "Configuração local salva." if saved else "O perfil local não foi salvo."
+            title = "Exportação incompleta"
+            detail = str(exc)
+            if exc.pending:
+                title = "Exportação incompleta — recuperação pendente"
+                detail += "\nSe necessário, reconecte a mídia original, confira a pasta e repita a exportação."
+            elif exc.preserved:
+                detail += "\nA configuração anterior do destino foi preservada ou restaurada."
+            QMessageBox.critical(self, title, f"{local}\n{detail}")
             return
-        
-        # Copia os ícones usados para a pasta icons do SD
-        dst_icons_folder = os.path.join(folder, "icons")
-        os.makedirs(dst_icons_folder, exist_ok=True)
-        
-        for icon_rel in iter_used_icons(self.cfg):
-            if icon_rel.replace("\\", "/").startswith("icons/"):
-                src_abs = os.path.join(APP_DIR, icon_rel.replace("/", os.sep))
-                if os.path.exists(src_abs):
-                    shutil.copy2(src_abs, os.path.join(dst_icons_folder, os.path.basename(src_abs)))
-                    
-        QMessageBox.information(self, "Sucesso", "Configuração e ícones copiados para o SD Card!")
+        message = "Configuração local salva. JSON e ícones verificados no destino."
+        if resumed:
+            message += "\nExportação interrompida anteriormente recuperada."
+        QMessageBox.information(self, "Exportação concluída", message)
 
 def run_editor(app):
     profile = load_for_editor(DEFAULT_CONFIG_PATH)
