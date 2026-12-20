@@ -1,4 +1,3 @@
-import json
 import os
 import shutil
 import sys
@@ -39,42 +38,102 @@ def empty_config():
     return {"pc_ip": "192.168.15.56", "current_page": 1, "pages": {}}
 
 LOAD_ERRORS = {
+    storage.LoadStatus.MISSING: "O arquivo de configuração não foi encontrado.",
     storage.LoadStatus.EMPTY: "O arquivo de configuração está vazio.",
     storage.LoadStatus.CORRUPT: "O arquivo não contém JSON válido em UTF-8.",
     storage.LoadStatus.INVALID: "A estrutura do perfil é inválida.",
+    storage.LoadStatus.INCOMPLETE: "Corrija os campos indicados antes de salvar ou exportar.",
     storage.LoadStatus.PERMISSION_DENIED: "Sem permissão para ler a configuração.",
     storage.LoadStatus.READ_ERROR: "Falha ao ler a configuração. Verifique o arquivo e o dispositivo.",
 }
 
 
+def ask_recovery(path, result):
+    dialog = QMessageBox()
+    dialog.setWindowTitle("Recuperação de configuração")
+    dialog.setTextFormat(Qt.PlainText)
+    dialog.setText(f"{LOAD_ERRORS[result.status]}\n{path}\n{result.detail}")
+    incomplete = result.status == storage.LoadStatus.INCOMPLETE
+    dialog.setInformativeText(
+        "Há um backup válido. Você pode editar o perfil atual ou recuperar o backup. "
+        "O original será preservado em uma cópia datada antes da substituição."
+        if incomplete else
+        "Foi encontrado um backup válido. Deseja recuperá-lo? "
+        "Se houver um arquivo danificado, uma cópia datada será preservada antes da restauração."
+    )
+    edit = dialog.addButton("Abrir para corrigir", QMessageBox.ActionRole) if incomplete else None
+    recover = dialog.addButton("Recuperar backup", QMessageBox.AcceptRole)
+    retry = dialog.addButton("Tentar novamente", QMessageBox.ActionRole)
+    cancel = dialog.addButton("Cancelar", QMessageBox.RejectRole)
+    dialog.setDefaultButton(edit if incomplete else cancel)
+    dialog.setEscapeButton(cancel)
+    dialog.exec()
+    clicked = dialog.clickedButton()
+    if incomplete and clicked is edit:
+        return "edit"
+    if clicked is recover:
+        return "recover"
+    return "retry" if clicked is retry else "cancel"
+
+
 def load_for_editor(path):
-    """Só abre o editor com um perfil válido ou em uma primeira utilização."""
+    """Mantém o hash dos mesmos bytes que originaram os dados exibidos."""
     while True:
         result = storage.load_config(path)
-        if result.status == storage.LoadStatus.MISSING:
-            return empty_config()
         if result.status == storage.LoadStatus.VALID:
-            return result.config
-        message = (f"{LOAD_ERRORS[result.status]}\n{path}\n{result.detail}\n\n"
-                   "O arquivo foi preservado. Corrija o problema e tente novamente "
-                   "ou cancele para sair.")
+            return result
+        message = f"{LOAD_ERRORS[result.status]}\n{path}\n{result.detail}"
+        if result.status in storage.RECOVERABLE:
+            backup = storage.load_config(storage.backup_path(path))
+            if result.status == backup.status == storage.LoadStatus.MISSING:
+                return storage.LoadResult(storage.LoadStatus.MISSING, empty_config())
+            if backup.status == storage.LoadStatus.VALID:
+                choice = ask_recovery(path, result)
+                if choice == "edit" and result.status == storage.LoadStatus.INCOMPLETE:
+                    return result
+                if choice == "retry":
+                    continue
+                if choice != "recover":
+                    return None
+                try:
+                    return storage.restore_backup(path, result, backup)
+                except storage.StorageError as exc:
+                    message = f"Não foi possível recuperar o perfil.\n{path}\n{exc}"
+            elif result.status == storage.LoadStatus.INCOMPLETE:
+                if backup.status != storage.LoadStatus.MISSING:
+                    message += f"\n\nBackup: {LOAD_ERRORS[backup.status]} {backup.detail}"
+                QMessageBox.warning(None, "Perfil aberto para correção", message)
+                return result
+            else:
+                message += f"\nBackup ({storage.backup_path(path)}): {LOAD_ERRORS[backup.status]} {backup.detail}"
+        message += "\n\nCorrija o problema e tente novamente ou cancele para sair."
         choice = QMessageBox.critical(None, "Não foi possível abrir o perfil", message,
                                       QMessageBox.Retry | QMessageBox.Cancel, QMessageBox.Cancel)
         if choice != QMessageBox.Retry:
             return None
 
-def save_config(path: str, cfg: dict) -> bool:
-    # O destino pode ter se tornado ilegível desde a abertura do editor.
-    result = storage.load_config(path)
-    if result.status in LOAD_ERRORS:
-        QMessageBox.critical(None, "Gravação bloqueada",
-                             f"{LOAD_ERRORS[result.status]}\n{path}\n{result.detail}\n"
-                             "O arquivo de destino foi preservado.")
+
+def save_config(path, cfg, expected_hash):
+    try:
+        return storage.save_config_atomic(path, cfg, expected_hash=expected_hash)
+    except storage.StorageError as exc:
+        QMessageBox.critical(None, "Não foi possível salvar",
+                             f"{path}\n{exc}\nSuas edições continuam no Configurator.")
+        return None
+
+
+def save_local(window):
+    candidate = window.cfg.copy()
+    ip = window.ip_input.text()
+    if ip != candidate.get("pc_ip", "192.168.15.56"):
+        candidate["pc_ip"] = ip.strip()
+    digest = save_config(window.cfg_path, candidate, window.config_hash)
+    if digest is None:
         return False
-    mode = "x" if result.status == storage.LoadStatus.MISSING else "w"
-    with open(path, mode, encoding="utf-8") as f:
-        json.dump(cfg, f, ensure_ascii=False, indent=2)
+    window.cfg = candidate
+    window.config_hash = digest
     return True
+
 
 def slot_keys(cfg, page, btn_id):
     if storage.uses_numeric_keys(cfg["pages"]):
@@ -178,6 +237,7 @@ class EditSlotDialog(QDialog):
         self.hotkey.setPlaceholderText("Ex: CTRL+SHIFT+S ou CTRL+[PLUS]")
         self.hotkey.setToolTip("Use [PLUS] para a tecla de adição, por exemplo CTRL+[PLUS].")
         self.original_keys = None
+        self.original_icon = slot.get("icon") if slot else ""
         self.goto_page = QSpinBox()
         self.goto_page.setRange(1, MAX_PAGES)
         
@@ -254,30 +314,36 @@ class EditSlotDialog(QDialog):
                     QMessageBox.warning(self, "Atalho inválido", str(exc))
                     return
 
-        # Trata o ícone: se for caminho absoluto, importa para a pasta local
+        # Corrigir outro campo não deve reimportar, normalizar ou criar o ícone.
         raw_icon = self.icon_path.text().strip()
-        if os.path.isabs(raw_icon):
+        if self.icon_path.text() == (self.original_icon or ""):
+            icon_rel = self.original_icon
+        elif os.path.isabs(raw_icon):
             icon_rel = import_icon(raw_icon)
         else:
             icon_rel = raw_icon.replace("\\", "/")
 
         if t == "open_app": 
-            self.result_slot = {"type": "open_app", "path": os.path.normpath(self.app_path.text().strip()), "icon": icon_rel}
+            path = self.app_path.text().strip()
+            self.result_slot = {"type": "open_app", "path": os.path.normpath(path) if path else "", "icon": icon_rel}
         elif t == "open_url": 
             self.result_slot = {"type": "open_url", "url": self.url.text().strip(), "icon": icon_rel}
         elif t == "hotkey": 
             self.result_slot = {"type": "hotkey", "keys": keys, "icon": icon_rel}
         elif t == "goto_page": 
             self.result_slot = {"type": "goto_page", "page": int(self.goto_page.value()), "icon": icon_rel}
-        
+        if icon_rel is None:
+            self.result_slot.pop("icon")
+
         self.accept()
 
 class MainWindow(QMainWindow):
-    def __init__(self, cfg: dict):
+    def __init__(self, profile: storage.LoadResult):
         super().__init__()
         self.setWindowTitle("Switch Deck Configurator")
         self.cfg_path = DEFAULT_CONFIG_PATH
-        self.cfg = cfg
+        self.cfg = profile.config
+        self.config_hash = profile.digest
 
         central = QWidget(); self.setCentralWidget(central); root = QVBoxLayout(central)
         
@@ -349,8 +415,7 @@ class MainWindow(QMainWindow):
                 tb.setIcon(QIcon())
 
     def save_local_only(self):
-        self.cfg["pc_ip"] = self.ip_input.text().strip()
-        if save_config(self.cfg_path, self.cfg):
+        if save_local(self):
             QMessageBox.information(self, "Salvo", "Configurações salvas na pasta local!")
 
     def send_to_switch(self):
@@ -363,15 +428,20 @@ class MainWindow(QMainWindow):
                 "Nenhum arquivo foi gravado ou convertido nesta tentativa de exportação."
             )
             return
-        self.cfg["pc_ip"] = self.ip_input.text().strip()
-        if not save_config(self.cfg_path, self.cfg):
+        if not save_local(self):
             return
         
         folder = QFileDialog.getExistingDirectory(self, "Selecione a pasta do projeto no SD (ex: SD:/switch/streamdeck_proto)")
         if not folder: return
         
-        # Salva o JSON no SD
-        if not save_config(os.path.join(folder, "config.json"), self.cfg):
+        # O SD tem seu próprio histórico. A cópia de ícones continua separada.
+        target = os.path.join(folder, "config.json")
+        destination = storage.load_config(target)
+        if destination.status not in (storage.LoadStatus.MISSING, storage.LoadStatus.VALID):
+            QMessageBox.critical(self, "Gravação bloqueada",
+                                 f"{target}\n{LOAD_ERRORS[destination.status]}\n{destination.detail}")
+            return
+        if not save_config(target, self.cfg, destination.digest):
             return
         
         # Copia os ícones usados para a pasta icons do SD
@@ -387,8 +457,8 @@ class MainWindow(QMainWindow):
         QMessageBox.information(self, "Sucesso", "Configuração e ícones copiados para o SD Card!")
 
 def run_editor(app):
-    cfg = load_for_editor(DEFAULT_CONFIG_PATH)
-    if cfg is None:
+    profile = load_for_editor(DEFAULT_CONFIG_PATH)
+    if profile is None:
         return 1
     try:
         ensure_dirs()
@@ -396,7 +466,7 @@ def run_editor(app):
         QMessageBox.critical(None, "Erro de acesso",
                              f"Não foi possível preparar as pastas de ícones.\n{exc}")
         return 1
-    w = MainWindow(cfg)
+    w = MainWindow(profile)
     w.show()
     return app.exec()
 
